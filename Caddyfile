@@ -1,0 +1,13 @@
+{
+	auto_https disable_redirects
+}
+
+ltlf2dfa.diag.uniroma1.it {
+	tls {
+		issuer acme {
+			disable_http_challenge
+		}
+	}
+
+	reverse_proxy web:8000
+}
