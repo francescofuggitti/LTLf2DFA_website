@@ -1,0 +1,10 @@
+[project]
+name = "ltlf2dfa-website"
+version = "0.1.0"
+description = "Web interface for LTLf2DFA"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "flask>=3.0,<4",
+    "gunicorn>=22,<24",
+    "ltlf2dfa==2.0.0",
+]

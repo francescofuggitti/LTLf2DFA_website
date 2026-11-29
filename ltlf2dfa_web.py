@@ -1,90 +1,156 @@
-from flask import Flask, render_template, request, url_for
-from ltlf2dfa.parser.ltlf import LTLfParser
-from ltlf2dfa.parser.pltlf import PLTLfParser
+import base64
+import logging
 import subprocess
 import os
-import datetime
-import uuid
-import base64
+import signal
+import sys
 
-PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
-FUTURE_OPS = {"X", "F", "U", "G", "W", "R"}
-PAST_OPS = {"Y", "O", "S", "H", "W", "P"}
+from flask import Flask, render_template, request
+from ltlf2dfa.parser.ltlf import LTLfParser
+from ltlf2dfa.parser.ppltl import PPLTLParser
 
 app = Flask(__name__)
 
+logger = logging.getLogger(__name__)
 
-def encode_svg(file):
-    """Encode file to base64."""
-    with open(file, "r") as image_file:
-        encoded_string = base64.b64encode(image_file.read().encode("utf-8"))
-    return encoded_string
+FUTURE_OPS = {"X", "F", "U", "G", "W", "R"}
+PAST_OPS = {"Y", "O", "S", "H", "W", "P"}
 
-
-def write_dot_file(dfa, name):
-    """Write DOT file."""
-    with open("{}/static/dot/{}.dot".format(PACKAGE_DIR, name), 'w') as fout:
-        fout.write(str(dfa).replace(" size = \"7.5,10.5\";", "").replace("LR", "TB"))
+MAX_FORMULA_LENGTH = 1000
+GRAPHVIZ_TIMEOUT = 10
 
 
-@app.route('/')
+CONVERSION_TIMEOUT = 30
+
+
+def convert_formula(formula_string, formula_type):
+    """Run MONA conversion in an isolated process group."""
+    process = subprocess.Popen(
+        [sys.executable, "-m", "conversion_worker", formula_type],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = process.communicate(
+            input=formula_string,
+            timeout=CONVERSION_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        logger.warning("MONA conversion exceeded %s seconds", CONVERSION_TIMEOUT)
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.communicate()
+        raise
+
+    if process.returncode != 0:
+        logger.error("MONA conversion failed: %s", stderr.strip())
+        raise RuntimeError("Automaton conversion failed")
+
+    if not stdout.strip():
+        raise RuntimeError("MONA returned an empty automaton")
+
+    return stdout
+
+
+def render_svg(dot_source):
+    """Render a DOT graph to SVG without temporary files."""
+    result = subprocess.run(
+        ["dot", "-Tsvg"],
+        input=dot_source,
+        text=True,
+        capture_output=True,
+        timeout=GRAPHVIZ_TIMEOUT,
+        check=True,
+    )
+    return base64.b64encode(
+        result.stdout.encode("utf-8")
+    ).decode("ascii")
+
+
+def error_response(message):
+    """Render an error using the existing templates."""
+    template = "dfa.html" if request.form.get("exampleCheck1") else "index.html"
+    return render_template(template, error=message)
+
+
+@app.route("/")
 def index():
     return render_template("index.html")
 
 
-@app.route('/about')
+@app.route("/about")
 def about():
     return render_template("about.html")
 
 
-@app.route('/ltlf_syntax')
+@app.route("/ltlf_syntax")
 def ltlf_syntax():
     return render_template("ltlf_syntax.html")
 
 
-@app.route('/pltlf_syntax')
+@app.route("/pltlf_syntax")
 def pltlf_syntax():
     return render_template("pltlf_syntax.html")
 
 
-@app.route('/dfa', methods=["POST"])
+@app.route("/dfa", methods=["POST"])
 def dfa():
-    formula_string = request.form["inputFormula"]
-    assert formula_string
-    automa_name = "dfa_" + str(datetime.datetime.now()).replace(" ", "_") + "_" + str(uuid.uuid4())
+    formula_string = request.form.get("inputFormula", "").strip()
 
-    if all(c in FUTURE_OPS for c in formula_string if c.isupper()):
-        f_parser = LTLfParser()
-        try:
-            formula = f_parser(formula_string)
-        except Exception as e:
-            if request.form.get("exampleCheck1"):
-                return render_template("dfa.html", error=str(e).encode("utf-8"))
-            return render_template("index.html", error=str(e).encode("utf-8"))
+    if not formula_string:
+        return error_response("Please enter a formula.")
+
+    if len(formula_string) > MAX_FORMULA_LENGTH:
+        return error_response("Formula is too long.")
+
+    # Preserve the original LTLf/PPLTL selection logic.
+    uppercase_ops = {c for c in formula_string if c.isupper()}
+
+    if uppercase_ops.issubset(FUTURE_OPS):
+        parser = LTLfParser()
+    elif uppercase_ops.issubset(PAST_OPS):
+        parser = PPLTLParser()
     else:
-        assert all(c in PAST_OPS for c in formula_string if c.isupper())
-        p_parser = PLTLfParser()
-        try:
-            formula = p_parser(formula_string)
-        except Exception as e:
-            if request.form.get("exampleCheck1"):
-                return render_template("dfa.html", error=str(e).encode("utf-8"))
-            return render_template("index.html", error=str(e).encode("utf-8"))
+        return error_response("Unsupported or mixed temporal operators.")
 
-    dfa = formula.to_dfa()
-    write_dot_file(str(dfa), automa_name)
-    subprocess.call('dot -Tsvg {} -o {}'.format("{}/static/dot/{}.dot".format(PACKAGE_DIR, automa_name),
-                                                "{}/static/tmp/{}.svg".format(PACKAGE_DIR, automa_name)), shell=True)
+    try:
+        formula = parser(formula_string)
+    except Exception:
+        return error_response("Invalid formula syntax.")
 
-    encoding = encode_svg("{}/static/tmp/{}.svg".format(PACKAGE_DIR, automa_name)).decode("utf-8")
+    try:
+        formula_type = "ltlf" if isinstance(parser, LTLfParser) else "ppltl"
+        dot_source = convert_formula(formula_string, formula_type)
+        dot_source = str(dot_source).replace(
+            ' size = "7.5,10.5";', ""
+        ).replace("rankdir = LR", "rankdir = TB")
 
-    os.unlink("{}/static/dot/{}.dot".format(PACKAGE_DIR, automa_name))
-    os.unlink("{}/static/tmp/{}.svg".format(PACKAGE_DIR, automa_name))
+        svg_base64 = render_svg(dot_source)
 
-    return render_template("dfa.html",
-                           formula=formula,
-                           output=encoding)
+    except subprocess.TimeoutExpired:
+        logger.warning("Conversion or Graphviz execution timed out")
+        return error_response("Automaton generation timed out.")
+
+    except (subprocess.CalledProcessError, OSError):
+        logger.exception("Automaton generation process failed")
+        return error_response("Unable to generate the automaton.")
+
+    except Exception:
+        logger.exception("Automaton conversion failed")
+        return error_response("Unable to convert the formula.")
+
+    return render_template(
+        "dfa.html",
+        formula=formula,
+        output=svg_base64,
+    )
 
 
 if __name__ == "__main__":
-    app.run(debug=True)
+    app = Flask(__name__)
+    app.config["MAX_CONTENT_LENGTH"] = 16 * 1024
